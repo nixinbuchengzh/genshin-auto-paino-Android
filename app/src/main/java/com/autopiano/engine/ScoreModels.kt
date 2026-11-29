@@ -11,15 +11,17 @@ class ScoreError(val line: Int, val col: Int, message: String) : Exception(
 data class Note(
     val slot: KeySlot,
     val start: Double,      // 单位：拍
-    val dur: Double,        // 单位：拍
+    var dur: Double,        // 单位：拍
     val src: String = "",
     val voice: String = "", // "melody" / "harmony" / ""
-    val midi: Int? = null
+    val midi: Int? = null,
+    val vel: Int = 80
 )
 
 data class ScoreMeta(
     var isMidi: Boolean = false,
     var midiShift: Int = 0,
+    var midiModulations: Int = 0,
     var midiMelodyTrack: Int? = null,
     var midiMelodyTrackName: String = "",
     var midiMelodyNotes: Int = 0,
@@ -42,7 +44,8 @@ data class PlayEvent(
     val t: Double,          // 秒
     val action: Int,        // 0=按下 1=抬起
     val slot: KeySlot,
-    val hold: Double = EngineConstants.MIN_GATE
+    val hold: Double = EngineConstants.MIN_GATE,
+    val priority: Int = 1   // 2=melody, 1=harmony/normal, 0=sustain
 )
 
 /**
@@ -75,6 +78,7 @@ data class CalibrationProfile(
             bottom = topEdge + height * 0.84f
         )
     }
+
     fun pointFor(slot: KeySlot, rows: Int, cols: Int): PointF {
         val x = if (cols <= 1) (left + right) * 0.5f
         else left + (right - left) * (slot.col.toFloat() / (cols - 1))
@@ -149,15 +153,26 @@ object EngineConstants {
     const val GATE_RATIO = 0.90
     const val MIN_GATE = 0.040
     const val MAX_HOLD_SEC = 0.065
+    const val MAX_LONG_HOLD_SEC = 6.0
+    const val LONG_PRESS_RELEASE_GAP_SEC = 0.050
+    const val LONG_PRESS_KEY_GAP_SEC = 0.045
+    const val LONG_PRESS_HARMONY_MAX_HOLD_SEC = 2.0
+    const val LONG_PRESS_MAX_POLY = 4
+
     const val MIN_NOTE_GAP_SEC = 0.045
-    const val MIN_KEY_GAP_SEC = 0.010
-    const val MIN_FAST_GATE = 0.016
+    const val MIN_KEY_GAP_SEC = 0.026
+    const val MIN_FAST_GATE = 0.025
 
     const val MIDI_MIN_VELOCITY = 1
     const val MIDI_MAX_POLYPHONY = 3
     const val MIDI_CHORD_WINDOW_SEC = 0.012
     const val MIDI_OCTAVE_SHIFT_PENALTY = 2.0
+    const val MIDI_PHRASE_GAP_SEC = 0.55
     const val MIDI_FAST_MELODY_SEC = 0.22
+
+    const val CHORD_ROLL_SEC = 0.014
+    const val CHORD_ROLL_MAX_SPREAD = 0.036
+    const val CHORD_ROLL_MIN_GAP_SEC = 0.16
 
     const val SUSTAIN_MIN_SEC = 2.0
     const val SUSTAIN_INTERVAL_SEC = 1.8

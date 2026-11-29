@@ -34,9 +34,15 @@ data class KeymapPreset(
         lo to hi
     }
 
+    val slotToMidi: Map<KeySlot, Int> by lazy {
+        noteToSlot.entries.associate { (name, slot) -> slot to Keymaps.noteNameToMidi(name) }
+    }
+
     fun slotForMidi(midi: Int): KeySlot? {
         if (Keymaps.isBlackKey(midi)) return null
-        val name = "${Keymaps.NOTE_NAMES[midi % 12]}${midi / 12 - 1}"
+        val pc = Math.floorMod(midi, 12)
+        val oct = Math.floorDiv(midi, 12) - 1
+        val name = "${Keymaps.NOTE_NAMES[pc]}$oct"
         return noteToSlot[name]
     }
 }
@@ -44,14 +50,17 @@ data class KeymapPreset(
 object Keymaps {
     val NOTE_NAMES = arrayOf("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
     val NOTE_TO_PC = NOTE_NAMES.withIndex().associate { (i, n) -> n to i }
+    val NOTE_NAME_REGEX = Regex("^([A-G]#?)(-?\\d+)$")
     private val SCALE7 = arrayOf("C", "D", "E", "F", "G", "A", "B")
     private val BLACK_PCS = setOf(1, 3, 6, 8, 10)
 
-    fun isBlackKey(midi: Int): Boolean = (midi % 12) in BLACK_PCS
+    fun isBlackKey(midi: Int): Boolean = Math.floorMod(midi, 12) in BLACK_PCS
 
     fun noteNameToMidi(name: String): Int {
-        val oct = name.last().digitToInt()
-        val pc = name.dropLast(1)
+        val m = NOTE_NAME_REGEX.matchEntire(name)
+            ?: throw IllegalArgumentException("无效音名: $name")
+        val pc = m.groupValues[1]
+        val oct = m.groupValues[2].toInt()
         return (oct + 1) * 12 + (NOTE_TO_PC[pc] ?: 0)
     }
 

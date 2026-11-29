@@ -8,6 +8,12 @@ import android.view.accessibility.AccessibilityEvent
 
 class AutoPianoAccessibilityService : AccessibilityService() {
 
+    data class GestureStroke(
+        val point: PointF,
+        val startDelayMs: Long,
+        val holdMs: Long
+    )
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
@@ -25,18 +31,24 @@ class AutoPianoAccessibilityService : AccessibilityService() {
         if (instance === this) instance = null
     }
 
-    fun tapChord(points: List<PointF>, holdMs: Long) {
-        if (points.isEmpty()) return
+    fun tapStrokes(strokes: List<GestureStroke>) {
+        if (strokes.isEmpty()) return
         val builder = GestureDescription.Builder()
-        val safeHold = holdMs.coerceIn(20L, 120L)
-        for (pt in points.take(10)) {
+        for (s in strokes.take(10)) {
             val path = Path().apply {
-                moveTo(pt.x, pt.y)
-                lineTo(pt.x + 0.5f, pt.y + 0.5f)
+                moveTo(s.point.x, s.point.y)
+                lineTo(s.point.x + 0.5f, s.point.y + 0.5f)
             }
-            builder.addStroke(GestureDescription.StrokeDescription(path, 0L, safeHold))
+            val safeStart = s.startDelayMs.coerceIn(0L, 1000L)
+            val safeHold = s.holdMs.coerceIn(20L, 6000L)
+            builder.addStroke(GestureDescription.StrokeDescription(path, safeStart, safeHold))
         }
         dispatchGesture(builder.build(), null, null)
+    }
+
+    fun tapChord(points: List<PointF>, holdMs: Long) {
+        if (points.isEmpty()) return
+        tapStrokes(points.map { GestureStroke(it, 0L, holdMs.coerceIn(20L, 120L)) })
     }
 
     companion object {

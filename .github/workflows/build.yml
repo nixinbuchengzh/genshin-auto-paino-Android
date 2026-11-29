@@ -47,8 +47,8 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
-      - name: Build Debug APK
-        run: ./gradlew app:assembleDebug --stacktrace --no-daemon
+      - name: Run Unit Tests and Build Debug APK
+        run: ./gradlew app:testDebugUnitTest app:assembleDebug --stacktrace --no-daemon
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
