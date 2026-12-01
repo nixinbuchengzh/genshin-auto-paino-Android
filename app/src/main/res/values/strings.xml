@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">枫吟</string>
-    <string name="accessibility_desc">用于在原神、光遇等游戏琴界面模拟多指弹奏点击</string>
+    <string name="accessibility_desc">使用多指手势弹奏已选曲谱，按前台应用变化暂停，并响应已配置的外接键盘快捷键。</string>
 </resources>

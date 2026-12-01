@@ -47,7 +47,7 @@ object ScoreLibrary {
     }
 
     @Synchronized
-    fun import(context: Context, uri: Uri): LibraryScore {
+    fun import(context: Context, uri: Uri, checkCancelled: () -> Unit = {}): LibraryScore {
         val resolver = context.contentResolver
         var name: String? = null
         var declaredSize: Long? = null
@@ -69,16 +69,19 @@ object ScoreLibrary {
                 }
             }
         }
-        val displayName = name?.takeIf { it.isNotBlank() }
+        var displayName = name?.takeIf { it.isNotBlank() }
             ?: uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
             ?: throw IOException("无法获取文件名")
         val extension = displayName.substringAfterLast('.', "").lowercase(Locale.ROOT)
-        require(extension in setOf("mid", "midi", "txt")) {
-            "仅支持 .mid、.midi 和 .txt 文件"
+        val bytes = if (extension == "flac") {
+            displayName = displayName.substringBeforeLast('.') + "_旋律.mid"
+            FlacMelody.convert(context, uri, checkCancelled)
+        } else {
+            require(extension in setOf("mid", "midi", "txt")) { "支持 MIDI、TXT 和 FLAC" }
+            require((declaredSize ?: 0L) <= MAX_BYTES) { "文件超过 10 MiB 上限" }
+            (resolver.openInputStream(uri) ?: throw IOException("无法打开文件")).use { readLimited(it) }
         }
-        require((declaredSize ?: 0L) <= MAX_BYTES.toLong()) { "文件超过 10 MiB 上限" }
-        val bytes = (resolver.openInputStream(uri) ?: throw IOException("无法打开文件"))
-            .use { readLimited(it) }
+        checkCancelled()
         val isMidi = validateFormat(displayName, bytes)
         val directory = File(context.filesDir, DIRECTORY)
         if (!directory.isDirectory && !directory.mkdirs()) throw IOException("无法创建本地曲库")

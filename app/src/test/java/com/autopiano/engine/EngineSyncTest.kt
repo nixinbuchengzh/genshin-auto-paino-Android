@@ -95,8 +95,8 @@ class EngineSyncTest {
         val evs = EventBuilder.build(s, preset = Keymaps.GENSHIN_3ROW, chordRoll = true)
         val firstChord = evs.filter { it.action == 0 && it.t < 1.0 }
         assertEquals(3, firstChord.size)
-        assertEquals(listOf(c4, e4, g4), firstChord.map { it.slot })
-        assertTrue(firstChord[0].t < firstChord[1].t && firstChord[1].t < firstChord[2].t)
+        assertEquals(setOf(c4, e4, g4), firstChord.map { it.slot }.toSet())
+        assertTrue(firstChord.all { it.t == 0.0 })
 
         // 验证光遇 (row 0 = 低音, row 2 = 高音) 微琶音同样从低音到高音排列
         val skyChord = JianpuParser.parse("[1 5 1^] 0-", preset = Keymaps.SKY_3X5)

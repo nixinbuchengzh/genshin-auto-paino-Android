@@ -5,55 +5,96 @@ import android.accessibilityservice.GestureDescription
 import android.graphics.Path
 import android.graphics.PointF
 import android.view.accessibility.AccessibilityEvent
+import com.autopiano.engine.KeySlot
+import com.autopiano.engine.TouchPart
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
 
 class AutoPianoAccessibilityService : AccessibilityService() {
-
-    data class GestureStroke(
-        val point: PointF,
-        val startDelayMs: Long,
-        val holdMs: Long
-    )
+    internal data class Finger(val part: TouchPart, val point: PointF)
+    private data class Held(val stroke: GestureDescription.StrokeDescription, val path: Path)
+    private val held = mutableMapOf<KeySlot, Held>()
+    private var revision = 0L
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
     }
 
+    var foreground: String? = null
+        private set
+    private val consumed = mutableSetOf<Int>()
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // 不需要监听界面文字，只用 dispatchGesture 注入点击
+        if (event?.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+        val app = event.packageName?.toString() ?: return
+        if (app == packageName && event.className?.toString()?.endsWith("Activity") != true) return
+        foreground = app
+        foregroundChanged?.invoke(app)
     }
 
-    override fun onInterrupt() {
+    override fun onKeyEvent(event: android.view.KeyEvent): Boolean {
+        val code = event.keyCode
+        if (event.action == android.view.KeyEvent.ACTION_UP) return consumed.remove(code)
+        if (event.action != android.view.KeyEvent.ACTION_DOWN) return false
+        if (event.repeatCount > 0) return code in consumed
+        if (shortcut?.invoke(code) != true) return false
+        consumed.add(code)
+        return true
     }
+    override fun onInterrupt() = releaseTouches()
 
     override fun onDestroy() {
-        super.onDestroy()
+        releaseTouches()
         if (instance === this) instance = null
+        super.onDestroy()
     }
 
-    fun tapStrokes(strokes: List<GestureStroke>) {
-        if (strokes.isEmpty()) return
-        val builder = GestureDescription.Builder()
-        for (s in strokes.take(10)) {
-            val path = Path().apply {
-                moveTo(s.point.x, s.point.y)
-                lineTo(s.point.x + 0.5f, s.point.y + 0.5f)
-            }
-            val safeStart = s.startDelayMs.coerceIn(0L, 1000L)
-            val safeHold = s.holdMs.coerceIn(20L, 6000L)
-            builder.addStroke(GestureDescription.StrokeDescription(path, safeStart, safeHold))
+    internal fun releaseTouches() {
+        revision++
+        if (held.isEmpty()) return
+        val end = GestureDescription.Builder()
+        for ((_, previous) in held) {
+            end.addStroke(previous.stroke.continueStroke(previous.path, 0, 1, false))
         }
-        dispatchGesture(builder.build(), null, null)
+        held.clear()
+        dispatchGesture(end.build(), null, null)
     }
 
-    fun tapChord(points: List<PointF>, holdMs: Long) {
-        if (points.isEmpty()) return
-        tapStrokes(points.map { GestureStroke(it, 0L, holdMs.coerceIn(20L, 120L)) })
+    internal suspend fun play(fingers: List<Finger>): Boolean {
+        val token = revision
+        val builder = GestureDescription.Builder()
+        val next = mutableMapOf<KeySlot, Held>()
+        for ((part, point) in fingers) {
+            val path = Path().apply { moveTo(point.x, point.y) }
+            val stroke = if (part.continued) {
+                val previous = held[part.slot] ?: return false
+                previous.stroke.continueStroke(previous.path, 0, part.hold, part.continues)
+            } else {
+                GestureDescription.StrokeDescription(path, part.delay, part.hold, part.continues)
+            }
+            builder.addStroke(stroke)
+            if (part.continues) next[part.slot] = Held(stroke, path)
+        }
+        held.clear()
+        held.putAll(next)
+        return suspendCancellableCoroutine { result ->
+            fun finish(ok: Boolean) {
+                if (!ok && token == revision) held.clear()
+                if (result.isActive) result.resume(ok || token != revision)
+            }
+            val callback = object : GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) = finish(true)
+                override fun onCancelled(gestureDescription: GestureDescription?) = finish(false)
+            }
+            if (!dispatchGesture(builder.build(), callback, null)) finish(false)
+        }
     }
 
     companion object {
-        @Volatile
-        var instance: AutoPianoAccessibilityService? = null
+        internal var shortcut: ((Int) -> Boolean)? = null
+        internal var foregroundChanged: ((String) -> Unit)? = null
+        @Volatile var instance: AutoPianoAccessibilityService? = null
             private set
     }
 }

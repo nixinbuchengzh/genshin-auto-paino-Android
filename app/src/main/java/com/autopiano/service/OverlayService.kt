@@ -58,13 +58,22 @@ class OverlayService : Service() {
     private var score: Score? = null
     private var rawFileBytes: ByteArray? = null
     private var rawFileName = ""
+    private var isTestScale = false
     private var isMidiFile = false
     private var player: PianoPlayer? = null
     private var looping = false
     private var sustain = false
     private var melodyOnly = false
     private var chordRoll = true
-    private var longPress = false
+    private var longPress = true
+    private val defaultKeys = linkedMapOf("播放" to KeyEvent.KEYCODE_F9, "停止" to KeyEvent.KEYCODE_F10,
+        "循环" to KeyEvent.KEYCODE_F7, "面板" to KeyEvent.KEYCODE_F8)
+    private val shortcuts = defaultKeys.toMutableMap()
+    private var resumeOnReturn = false
+    private var escPause = true
+    private var arrowSeek = true
+    private var pauseOnSwitch = true
+    private var playingPackage: String? = null
     private val speeds = doubleArrayOf(0.5, 0.75, 1.0, 1.25, 1.5, 2.0)
     private var speedIdx = 2
     private var statusTv: TextView? = null
@@ -92,16 +101,23 @@ class OverlayService : Service() {
                 preset = Keymaps.PRESETS[idx]
             }
         }
+        for ((action, default) in shortcuts.toMap()) shortcuts[action] = sp.getInt("key_$action", default)
+        escPause = sp.getBoolean("escPause", true)
+        arrowSeek = sp.getBoolean("arrowSeek", true)
+        pauseOnSwitch = sp.getBoolean("pauseOnSwitch", true)
         speedIdx = sp.getInt("speedIdx", 2).coerceIn(0, speeds.lastIndex)
         looping = sp.getBoolean("looping", false)
         sustain = sp.getBoolean("sustain", false)
         melodyOnly = sp.getBoolean("melodyOnly", false)
         chordRoll = sp.getBoolean("chordRoll", true)
-        longPress = sp.getBoolean("longPress", false)
+        longPress = sp.getBoolean("longPress", true)
     }
 
     private fun savePrefs() {
         getSharedPreferences("autopiano_prefs", MODE_PRIVATE).edit()
+            .also { edit -> shortcuts.forEach { (action, key) -> edit.putInt("key_$action", key) } }
+            .putBoolean("escPause", escPause).putBoolean("arrowSeek", arrowSeek)
+            .putBoolean("pauseOnSwitch", pauseOnSwitch)
             .putString("presetId", preset.id)
             .putInt("speedIdx", speedIdx)
             .putBoolean("looping", looping)
@@ -123,9 +139,23 @@ class OverlayService : Service() {
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
         screen = readScreen()
         calibration = loadCalibration()
+        AutoPianoAccessibilityService.shortcut = ::handleShortcut
+        AutoPianoAccessibilityService.foregroundChanged = { app ->
+            if (player?.state == "playing" && playingPackage != null && app != playingPackage) {
+                resumeOnReturn = !pauseOnSwitch
+                player?.pause()
+                setStatus("已切换应用，演奏暂停")
+            } else if (resumeOnReturn && app == playingPackage && player?.state == "paused" && !panelAttached) {
+                resumeOnReturn = false
+                togglePlay()
+            }
+        }
         buildPanel()
         buildBall()
         showBall()
+        rawFileName = "小星星"
+        rawFileBytes = assets.open("score.txt").use { it.readBytes() }
+        reparseLoadedScore()
         displayManager = getSystemService(DisplayManager::class.java)
         displayManager?.registerDisplayListener(displayListener, mainHandler)
     }
@@ -149,6 +179,8 @@ class OverlayService : Service() {
     }
 
     override fun onDestroy() {
+        AutoPianoAccessibilityService.shortcut = null
+        AutoPianoAccessibilityService.foregroundChanged = null
         destroying = true
         generation++
         serviceScope.cancel()
@@ -290,7 +322,7 @@ class OverlayService : Service() {
         speedBtn = button("${(speeds[speedIdx] * 100).toInt()}%") { cycleSpeed() }
         row(body, modeBtn!! to 1.7f, speedBtn!! to 0.8f, button("校准") { openCalibration() } to 1f)
         loopBtn = button(if (looping) "循环:开" else "循环:关") { toggleLoop() }
-        row(body, button("本地曲库") { openScorePicker() } to 1.4f, loopBtn!! to 1f)
+        row(body, button("本地曲库") { openScorePicker() } to 1.4f, button("试音") { loadScale() } to 1f, loopBtn!! to 1f)
         val options1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         options1.addView(CheckBox(this).apply {
             text = "和弦琶音"
@@ -300,7 +332,7 @@ class OverlayService : Service() {
             setOnCheckedChangeListener { _, checked ->
                 chordRoll = checked
                 savePrefs()
-                player?.let { it.chordRoll = checked; it.rebuild() }
+                player?.let { it.chordRoll = checked; it.refreshArticulation() }
             }
         }, LinearLayout.LayoutParams(0, -2, 1f))
         options1.addView(CheckBox(this).apply {
@@ -311,7 +343,7 @@ class OverlayService : Service() {
             setOnCheckedChangeListener { _, checked ->
                 longPress = checked
                 savePrefs()
-                player?.let { it.longPress = checked; it.rebuild() }
+                player?.let { it.longPress = checked; it.refreshArticulation() }
             }
         }, LinearLayout.LayoutParams(0, -2, 1f))
         body.addView(options1)
@@ -325,7 +357,7 @@ class OverlayService : Service() {
             setOnCheckedChangeListener { _, checked ->
                 sustain = checked
                 savePrefs()
-                player?.let { it.sustain = checked; it.rebuild() }
+                player?.let { it.sustain = checked; it.refreshArticulation() }
             }
         }, LinearLayout.LayoutParams(0, -2, 1f))
         options2.addView(CheckBox(this).apply {
@@ -336,10 +368,66 @@ class OverlayService : Service() {
             setOnCheckedChangeListener { _, checked ->
                 melodyOnly = checked
                 savePrefs()
-                reparseLoadedScore()
+                if (isMidiFile) reparseLoadedScore(seekPosSec)
             }
         }, LinearLayout.LayoutParams(0, -2, 1f))
         body.addView(options2)
+        val controls = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+        body.addView(button("键盘与切换应用设置") {
+            controls.visibility = if (controls.visibility == View.GONE) View.VISIBLE else View.GONE
+        })
+        body.addView(controls)
+        fun option(title: String, value: Boolean, set: (Boolean) -> Unit) {
+            controls.addView(CheckBox(this).apply {
+                text = title
+                isChecked = value
+                setTextColor(Color.LTGRAY)
+                setOnCheckedChangeListener { _, v -> set(v); savePrefs() }
+            })
+        }
+        option("切回游戏后保持暂停", pauseOnSwitch) { pauseOnSwitch = it }
+        option("Esc 暂停", escPause) { escPause = it }
+        option("方向键快进 / 后退", arrowSeek) { arrowSeek = it }
+        val buttons = mutableMapOf<String, Button>()
+        fun updateLabels() = buttons.forEach { (name, b) ->
+            val key = shortcuts.getValue(name)
+            b.text = "$name · " + if (key == 0) "禁用" else KeyEvent.keyCodeToString(key).removePrefix("KEYCODE_")
+        }
+        for (action in shortcuts.keys) {
+            val b = button(action) {
+                val keys = listOf(0) + (KeyEvent.KEYCODE_F5..KeyEvent.KEYCODE_F10)
+                val old = shortcuts.getValue(action)
+                val next = keys[(keys.indexOf(old) + 1) % keys.size]
+                if (next != 0) shortcuts.entries.firstOrNull { it.value == next }?.setValue(old)
+                shortcuts[action] = next
+                savePrefs()
+                updateLabels()
+            }
+            buttons[action] = b
+            controls.addView(b)
+        }
+        updateLabels()
+        controls.addView(button("恢复默认演奏设置") {
+            val position = seekPosSec
+            shortcuts.putAll(defaultKeys)
+            arrowSeek = true
+            escPause = true
+            pauseOnSwitch = true
+            looping = false
+            chordRoll = true
+            longPress = true
+            sustain = false
+            melodyOnly = false
+            speedIdx = 2
+            presetIdx = 0
+            preset = Keymaps.PRESETS.first()
+            calibration = loadCalibration()
+            savePrefs()
+            collapsePanel()
+            buildPanel()
+            expandPanel()
+            if (isTestScale) loadScale(position) else reparseLoadedScore(position)
+        })
         body.addView(label("开始/继续后自动收起；双击悬浮球暂停/继续", 10f))
         val scroll = ScrollView(this).apply { addView(body); isFillViewport = true }
         root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -374,7 +462,11 @@ class OverlayService : Service() {
             elevation = dp(4).toFloat()
         }
         ballView = ball
-        ballLp = overlayParams(dp(48), dp(48)).apply { x = dp(8); y = dp(64) }
+        ballLp = overlayParams(dp(48), dp(48)).apply {
+            val prefs = getSharedPreferences("autopiano_prefs", MODE_PRIVATE)
+            x = prefs.getInt("ballX", dp(8))
+            y = prefs.getInt("ballY", dp(64))
+        }
         // 单击展开，长按暂停/继续。长按不会因为展开面板而挡住游戏。
         val detector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
             override fun onDown(e: MotionEvent) = true
@@ -423,6 +515,8 @@ class OverlayService : Service() {
                         lp.x = if (lp.x + lp.width / 2 < screen.width / 2) dp(8) else screen.width - lp.width - dp(8)
                         clampWindow(lp, lp.width, lp.height)
                         wm.updateViewLayout(window, lp)
+                        getSharedPreferences("autopiano_prefs", MODE_PRIVATE).edit()
+                            .putInt("ballX", lp.x).putInt("ballY", lp.y).apply()
                     }
                 }
                 MotionEvent.ACTION_CANCEL -> detector?.onTouchEvent(ev)
@@ -512,28 +606,23 @@ class OverlayService : Service() {
             pt.y >= location[1] - padding && pt.y <= location[1] + view.height + padding
     }
 
-    private fun dispatchSafely(token: Int, strokes: List<Triple<PointF, Long, Long>>) {
-        // 窗口只能在主线程检查；阻止延迟的旧曲谱回调和误点控制界面。
-        mainHandler.post {
-            if (destroying || token != generation || player?.state != "playing") return@post
-            if (readScreen() != screen) { refreshScreen(); return@post }
-            if (calibrationOverlay != null || pickerView != null ||
-                strokes.any { (pt, _, _) -> windowContains(panelView, pt) || windowContains(ballView, pt) }) {
+    private suspend fun dispatchSafely(token: Int, frame: TouchFrame) = withContext(Dispatchers.Main.immediate) {
+        if (destroying || token != generation || player?.state != "playing") return@withContext
+        if (readScreen() != screen) { refreshScreen(); return@withContext }
+        val strokes = frame.parts.map { part ->
+            AutoPianoAccessibilityService.Finger(part, calibration.pointFor(part.slot, preset.rows, preset.cols))
+        }
+        if (calibrationOverlay != null || pickerView != null ||
+            strokes.any { windowContains(panelView, it.point) || windowContains(ballView, it.point) }) {
+            player?.pause()
+            setStatus("已暂停：控制窗口挡住琴键")
+            return@withContext
+        }
+        val service = AutoPianoAccessibilityService.instance
+        if (service == null || !service.play(strokes)) {
+            if (token == generation && player?.state == "playing") {
                 player?.pause()
-                setStatus("已暂停：控制窗口挡住琴键，请移动悬浮球后继续")
-                Toast.makeText(this, status, Toast.LENGTH_SHORT).show()
-                return@post
-            }
-            val accessibility = AutoPianoAccessibilityService.instance
-            if (accessibility == null) {
-                player?.pause()
-                setStatus("无障碍服务已断开，请重新开启")
-            } else {
-                accessibility.tapStrokes(
-                    strokes.map { (pt, delayMs, holdMs) ->
-                        AutoPianoAccessibilityService.GestureStroke(pt, delayMs, holdMs)
-                    }
-                )
+                setStatus("触控已中断，请检查无障碍服务后继续")
             }
         }
     }
@@ -584,6 +673,8 @@ class OverlayService : Service() {
     }
 
     private fun beginLoad() {
+        isTestScale = false
+        resumeOnReturn = false
         loadJob?.cancel()
         generation++
         player?.dispose()
@@ -597,7 +688,8 @@ class OverlayService : Service() {
         setStatus("正在加载曲谱…")
     }
 
-    private fun reparseLoadedScore() {
+    private fun reparseLoadedScore(position: Double = 0.0) {
+        resumeOnReturn = false
         val bytes = rawFileBytes ?: return
         loadJob?.cancel()
         generation++
@@ -629,7 +721,8 @@ class OverlayService : Service() {
                     sustain = sustain,
                     chordRoll = chordRoll,
                     longPress = longPress,
-                    dispatchStrokes = { strokes -> dispatchSafely(token, strokes) },
+                    dispatchFrame = { frame -> dispatchSafely(token, frame) },
+                    releaseTouches = { AutoPianoAccessibilityService.instance?.releaseTouches() },
                     onProgress = { cur, tot -> mainHandler.post {
                         if (token == generation && !seekingByUser) {
                             seekPosSec = cur * speeds[speedIdx]
@@ -650,7 +743,7 @@ class OverlayService : Service() {
                     } }
                 )
                 durationSec = sc.lengthBeats * 60.0 / sc.bpm
-                seekPosSec = 0.0
+                seekPosSec = position.coerceIn(0.0, durationSec)
                 updateTimeLabel()
                 val extra = buildString {
                     if (sc.meta.isMidi) {
@@ -676,7 +769,25 @@ class OverlayService : Service() {
         }
     }
 
+    private fun handleShortcut(key: Int): Boolean {
+        if (destroying || calibrationOverlay != null || pickerView != null) return false
+        val action = shortcuts.entries.firstOrNull { it.value != 0 && it.value == key }?.key
+        when {
+            action == "面板" -> if (panelAttached) collapsePanel() else expandPanel()
+            player == null -> return false
+            action == "播放" -> togglePlay()
+            action == "停止" -> stopPlay()
+            action == "循环" -> toggleLoop()
+            escPause && key == KeyEvent.KEYCODE_ESCAPE && player?.state == "playing" -> player?.pause()
+            arrowSeek && player?.state in listOf("playing", "paused") && key == KeyEvent.KEYCODE_DPAD_LEFT -> seekBy(-10.0)
+            arrowSeek && player?.state in listOf("playing", "paused") && key == KeyEvent.KEYCODE_DPAD_RIGHT -> seekBy(10.0)
+            else -> return false
+        }
+        return true
+    }
+
     private fun togglePlay() {
+        resumeOnReturn = false
         refreshScreen()
         val p = player ?: run { setStatus("请先从本地曲库选择曲谱"); return }
         if (p.state == "playing") { p.pause(); return }
@@ -690,6 +801,7 @@ class OverlayService : Service() {
             setStatus("琴键区域过大，无法避让悬浮球，请重新校准")
             return
         }
+        playingPackage = AutoPianoAccessibilityService.instance?.foreground
         collapsePanel()
         if (p.state == "paused") p.resume()
         else {
@@ -700,7 +812,7 @@ class OverlayService : Service() {
         updateBall()
     }
 
-    private fun stopPlay() { player?.stop(); seekPosSec = 0.0; updateTimeLabel(); updateBall() }
+    private fun stopPlay() { resumeOnReturn = false; player?.stop(); seekPosSec = 0.0; updateTimeLabel(); updateBall() }
     private fun seekBy(delta: Double) {
         if (durationSec > 0) seekToDisplay((seekPosSec + delta).coerceIn(0.0, durationSec))
     }
@@ -710,6 +822,17 @@ class OverlayService : Service() {
         seekPosSec = if (p != null && (p.state == "playing" || p.state == "paused")) p.seek(sec / ratio) * ratio else sec
         updateTimeLabel()
     }
+    private fun loadScale(position: Double = 0.0) {
+        beginLoad()
+        isTestScale = true
+        rawFileName = "试音音阶"
+        rawFileBytes = ("BPM 70\n" + preset.noteToSlot.keys.sortedBy(Keymaps::noteNameToMidi).joinToString(" ") { name ->
+            ("CDEFGAB".indexOf(name[0]) + 1).toString() + "^".repeat(name.last().digitToInt() - 4)
+        }).toByteArray()
+        isMidiFile = false
+        reparseLoadedScore(position)
+    }
+
     private fun cyclePreset() {
         presetIdx = (presetIdx + 1) % Keymaps.PRESETS.size
         preset = Keymaps.PRESETS[presetIdx]
@@ -718,7 +841,7 @@ class OverlayService : Service() {
         calibration = loadCalibration()
         player?.calibration = calibration
         modeBtn?.text = preset.displayName
-        reparseLoadedScore()
+        if (isTestScale) loadScale(seekPosSec) else reparseLoadedScore(seekPosSec)
     }
     private fun cycleSpeed() {
         speedIdx = (speedIdx + 1) % speeds.size

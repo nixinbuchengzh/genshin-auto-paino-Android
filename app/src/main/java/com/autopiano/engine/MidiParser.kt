@@ -65,7 +65,7 @@ object MidiParser {
     private fun decodeText(payload: ByteArray): String {
         for (cs in listOf(Charsets.UTF_8, Charset.forName("GB18030"), Charsets.ISO_8859_1)) {
             try {
-                return String(payload, cs).trim()
+                return cs.newDecoder().decode(java.nio.ByteBuffer.wrap(payload)).toString().trim()
             } catch (_: Exception) {
             }
         }
@@ -114,50 +114,33 @@ object MidiParser {
             val intervals = chIntervals[n.ch]
             var newEnd = n.end
             if (intervals != null) {
-                for ((ps, pe) in intervals) {
-                    if (n.end in ps..pe) {
-                        var limit = min(pe, n.start + maxHold)
-                        val nxt = nextOnset[idx]
-                        if (nxt != null && nxt > n.end) {
-                            limit = min(limit, nxt)
-                        }
-                        newEnd = limit
-                        break
-                    }
+                val index = intervals.binarySearchBy(n.end) { it.first }
+                val pos = if (index >= 0) index else -index - 2
+                if (pos >= 0 && n.end < intervals[pos].second) {
+                    newEnd = minOf(intervals[pos].second, n.start + maxHold, nextOnset[idx] ?: Int.MAX_VALUE)
                 }
             }
             n.copy(end = max(n.end, newEnd))
         }
     }
 
-    private fun buildTempoMap(tempos: List<Pair<Int, Int>>, division: Int): List<Pair<Int, Double>> {
-        val div = if (division > 0) division.toDouble() else 480.0
-        val sorted = tempos.filter { it.second > 0 }.sortedBy { it.first }.toMutableList()
-        if (sorted.isEmpty()) sorted.add(0 to 500000)
-        if (sorted[0].first > 0) sorted.add(0, 0 to sorted[0].second)
-        val merged = mutableListOf<Pair<Int, Int>>()
-        for ((t, u) in sorted) {
-            if (merged.isNotEmpty() && merged.last().first == t) {
-                merged[merged.lastIndex] = t to u
-            } else {
-                merged.add(t to u)
-            }
+    private data class Tempo(val tick: Int, val seconds: Double, val rate: Double)
+
+    private fun buildTempoMap(tempos: List<Pair<Int, Int>>, division: Int): List<Tempo> {
+        val changes = sortedMapOf(0 to 500000)
+        tempos.forEach { (tick, us) -> if (us > 0) changes[tick] = us }
+        val segments = mutableListOf<Tempo>()
+        for ((tick, us) in changes) {
+            val seconds = segments.lastOrNull()?.let { it.seconds + (tick - it.tick) * it.rate } ?: 0.0
+            segments.add(Tempo(tick, seconds, us / 1_000_000.0 / division))
         }
-        return merged.map { (t, u) -> t to (u / 1_000_000.0 / div) }
+        return segments
     }
 
-    private fun tickToSec(tmap: List<Pair<Int, Double>>, tick: Int): Double {
-        var sec = 0.0
-        for (i in tmap.indices) {
-            val (t, spt) = tmap[i]
-            if (i + 1 < tmap.size && tick >= tmap[i + 1].first) {
-                sec += (tmap[i + 1].first - t) * spt
-                continue
-            }
-            if (tick > t) sec += (tick - t) * spt
-            break
-        }
-        return sec
+    private fun tickToSec(tmap: List<Tempo>, tick: Int): Double {
+        val index = tmap.binarySearchBy(tick) { it.tick }
+        val seg = tmap[if (index >= 0) index else -index - 2]
+        return seg.seconds + (tick - seg.tick) * seg.rate
     }
 
     fun parse(
@@ -369,7 +352,7 @@ object MidiParser {
         trackNames: Map<Int, String> = emptyMap(),
         vtrackToReal: Map<Int, Int> = emptyMap()
     ): Int? {
-        val groups = items.groupBy { (it.start * 1_000_000.0).roundToInt() }
+        val groups = items.groupBy { kotlin.math.round(it.start * 1_000_000.0).toLong() }
         val stats = mutableMapOf<Int, DoubleArray>() // cnt, pitchSum, durSum, onsets
         val byTrack = mutableMapOf<Int, MutableList<BeatNote>>()
         for (g in groups.values) {
@@ -396,7 +379,7 @@ object MidiParser {
             val cnt = s[0].toInt()
             if (cnt < max(6, (maxCnt * 0.04).toInt())) continue
             val tItems = byTrack[tr]!!
-            val tg = tItems.groupBy { (it.start * 1_000_000.0).roundToInt() }.toSortedMap()
+            val tg = tItems.groupBy { kotlin.math.round(it.start * 1_000_000.0).toLong() }.toSortedMap()
             val tops = tg.values.map { list -> list.maxBy { it.pitch }.pitch }
             if (tops.toSet().size < 3) continue
             var stepCnt = 0
@@ -1037,6 +1020,7 @@ object MidiParser {
             val start = group[0].start
             val peers = group.map { it.pitch }
             val melodyNote = groupMelodies[gi]
+            if (melodyOnly && melodyNote == null) return@forEachIndexed
 
             var duckAccomp = false
             var nextMelRaw: Int? = null
@@ -1095,7 +1079,7 @@ object MidiParser {
                 score.notes.add(
                     Note(
                         slot = slot,
-                        start = start,
+                        start = it.start,
                         dur = max(it.dur, 0.05),
                         src = "midi",
                         voice = if (isMelody) "melody" else "harmony",
@@ -1107,7 +1091,7 @@ object MidiParser {
 
             if (velDynamic && is3Row && !melodyOnly && !duckAccomp &&
                 melodyNote != null && melodyNote.vel >= velP85 &&
-                used.size < EngineConstants.MIDI_MAX_POLYPHONY + 1
+                used.size < curPoly
             ) {
                 val octP = melPlayed - 12
                 if (octP in lo..hi && octP !in usedPitches && !hasMinorSecondClash(octP, usedPitches)) {
@@ -1116,7 +1100,7 @@ object MidiParser {
                         score.notes.add(
                             Note(
                                 slot = octSlot,
-                                start = start,
+                                start = melodyNote.start,
                                 dur = max(melodyNote.dur, 0.05),
                                 src = "midi",
                                 voice = "harmony",

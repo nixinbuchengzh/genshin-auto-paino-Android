@@ -32,7 +32,6 @@ object EventBuilder {
 
     private fun normalizeKeyEvents(
         events: List<PlayEvent>,
-        minGate: Double,
         maxHold: Double,
         keyGap: Double,
         maxPoly: Int?
@@ -62,7 +61,7 @@ object EventBuilder {
             }
             for (i in selected.indices) {
                 val ev = selected[i]
-                var hold = max(EngineConstants.MIN_FAST_GATE, min(max(minGate, ev.hold), maxHold))
+                var hold = max(EngineConstants.MIN_FAST_GATE, min(ev.hold, maxHold))
                 if (i + 1 < selected.size) {
                     val gap = selected[i + 1].t - ev.t
                     val effGap = if (gap >= EngineConstants.MIN_FAST_GATE + prefGap) prefGap else EngineConstants.MIN_KEY_GAP_SEC
@@ -109,7 +108,7 @@ object EventBuilder {
         sustainInterval: Double = EngineConstants.SUSTAIN_INTERVAL_SEC,
         minGap: Double = EngineConstants.MIN_NOTE_GAP_SEC,
         chordRoll: Boolean = true,
-        longPress: Boolean = false
+        longPress: Boolean = true
     ): List<PlayEvent> {
         val playBpm = max(1.0, bpm)
         val baseBpm = max(1.0, score.bpm)
@@ -151,7 +150,10 @@ object EventBuilder {
         fun nearMelody(n: Note): Boolean {
             if (n.voice != "harmony") return false
             val t = n.start * baseBeatSec
-            return melodyTimes[n.slot.id]?.any { abs(t - it) < 0.042 } == true
+            val times = melodyTimes[n.slot.id] ?: return false
+            val index = times.binarySearch(t - 0.042)
+            val pos = if (index >= 0) index + 1 else -index - 1
+            return pos < times.size && times[pos] < t + 0.042
         }
 
         ns = ns.filter { !nearMelody(it) }
@@ -229,9 +231,15 @@ object EventBuilder {
                 }
             }
 
+            val anchor = group.indexOfFirst { it.voice == "melody" }.coerceAtLeast(0)
+            if (anchor > 0 && rollStep > 0.0) {
+                val available = if (gi == 0) startSec else min(startSec,
+                    (group[0].start - groups[gi - 1][0].start) * beatSec * 0.22)
+                rollStep = min(rollStep, available / anchor)
+            }
             group.forEachIndexed { idx, n ->
                 val prio = if (n.voice == "melody") 2 else 1
-                val noteT = startSec + idx * rollStep
+                val noteT = startSec + (idx - anchor) * rollStep
                 val isMidiHarmony = n.src == "midi" && n.voice != "melody"
                 val durSec = n.dur * beatSec
 
@@ -299,7 +307,6 @@ object EventBuilder {
 
         return normalizeKeyEvents(
             events,
-            minGate = gateSec,
             maxHold = maxHold,
             keyGap = keyGap,
             maxPoly = if (longPress) EngineConstants.LONG_PRESS_MAX_POLY else null

@@ -1,12 +1,12 @@
 package com.autopiano.engine
 
-import android.graphics.PointF
+import android.accessibilityservice.GestureDescription
 import kotlinx.coroutines.*
 import kotlin.coroutines.coroutineContext
 import kotlin.math.max
 import kotlin.math.min
 
-class PianoPlayer(
+internal class PianoPlayer(
     var score: Score,
     var preset: KeymapPreset,
     @Volatile var calibration: CalibrationProfile,
@@ -14,8 +14,9 @@ class PianoPlayer(
     var loop: Boolean = false,
     var sustain: Boolean = false,
     var chordRoll: Boolean = true,
-    var longPress: Boolean = false,
-    private val dispatchStrokes: (List<Triple<PointF, Long, Long>>) -> Unit,
+    var longPress: Boolean = true,
+    private val dispatchFrame: suspend (TouchFrame) -> Unit,
+    private val releaseTouches: () -> Unit,
     private val onProgress: (curSec: Double, totalSec: Double) -> Unit,
     private val onState: (state: String) -> Unit
 ) {
@@ -49,6 +50,12 @@ class PianoPlayer(
         )
     }
 
+    fun refreshArticulation() {
+        releaseTouches()
+        rebuild()
+        if (state == "playing") seekReqSec = currentPosSec
+    }
+
     fun start(fromSec: Double = 0.0) {
         if (job?.isActive == true) {
             resume()
@@ -64,6 +71,7 @@ class PianoPlayer(
 
     fun pause() {
         if (job?.isActive == true) {
+            releaseTouches()
             paused = true
             setState("paused")
         }
@@ -82,6 +90,7 @@ class PianoPlayer(
     }
 
     fun stop() {
+        releaseTouches()
         job?.cancel()
         job = null
         paused = false
@@ -92,6 +101,7 @@ class PianoPlayer(
     }
 
     fun seek(sec: Double): Double {
+        releaseTouches()
         val clamped = sec.coerceIn(0.0, max(0.0, durationSec))
         when (state) {
             "playing" -> seekReqSec = clamped
@@ -109,6 +119,7 @@ class PianoPlayer(
     }
 
     fun setTempo(newBpm: Double): Double {
+        releaseTouches()
         val safeBpm = max(1.0, newBpm)
         val atSec = if (state == "playing") currentPosSec else pausedPosSec
         val beat = atSec * bpm / 60.0
@@ -151,12 +162,11 @@ class PianoPlayer(
     }
 
     private suspend fun runOnce(): Boolean {
-        var evs = events.filter { it.action == 0 }
-        if (evs.isEmpty()) return false
-
         var startSec = pausedPosSec
+        val limit = GestureDescription.getMaxStrokeCount()
+        var frames = touchFrames(events, startSec, limit)
         var dur = durationSec
-        var idx = evs.indexOfFirst { it.t >= startSec }.let { if (it < 0) evs.size else it }
+        var idx = 0
         var t0Ns = System.nanoTime() - (startSec * 1_000_000_000.0).toLong()
         var lastProgress = -1.0
 
@@ -179,10 +189,10 @@ class PianoPlayer(
                     }
                     delay(20)
                 }
-                evs = events.filter { it.action == 0 }
                 dur = durationSec
                 startSec = pausedPosSec
-                idx = evs.indexOfFirst { it.t >= startSec }.let { if (it < 0) evs.size else it }
+                frames = touchFrames(events, startSec, limit)
+                idx = 0
                 t0Ns = System.nanoTime() - (startSec * 1_000_000_000.0).toLong()
                 lastProgress = -1.0
                 continue
@@ -191,12 +201,12 @@ class PianoPlayer(
             val req = seekReqSec
             if (req != null) {
                 seekReqSec = null
-                evs = events.filter { it.action == 0 }
                 dur = durationSec
                 startSec = req
                 pausedPosSec = req
                 currentPosSec = req
-                idx = evs.indexOfFirst { it.t >= startSec }.let { if (it < 0) evs.size else it }
+                frames = touchFrames(events, startSec, limit)
+                idx = 0
                 t0Ns = System.nanoTime() - (startSec * 1_000_000_000.0).toLong()
                 lastProgress = -1.0
                 continue
@@ -204,9 +214,9 @@ class PianoPlayer(
 
             val now = (System.nanoTime() - t0Ns) / 1_000_000_000.0
             currentPosSec = now
-            if (idx >= evs.size && now >= dur) break
+            if (idx >= frames.size && now >= dur) break
 
-            val nextT = if (idx < evs.size) evs[idx].t else dur
+            val nextT = if (idx < frames.size) frames[idx].time else dur
             val wait = nextT - now
             if (wait > 0.002) {
                 if (now - lastProgress >= 0.05) {
@@ -219,33 +229,19 @@ class PianoPlayer(
                 continue
             }
 
-            if (idx < evs.size) {
-                // 将 42ms 内不同琴键的音符（含微琶音）合批为一次多指手势，保留各自触键延迟，防手势互相抢断
-                val anchorT = evs[idx].t
-                val batch = mutableListOf<PlayEvent>()
-                val batchSlots = HashSet<String>()
-                while (idx < evs.size && evs[idx].t - anchorT <= 0.042 && batch.size < 8) {
-                    val cand = evs[idx]
-                    if (!batchSlots.add(cand.slot.id)) break
-                    batch.add(cand)
-                    idx++
-                }
-                val nextBatchT = if (idx < evs.size) evs[idx].t else Double.POSITIVE_INFINITY
-                val availMs = if (nextBatchT.isFinite()) {
-                    ((nextBatchT - anchorT) * 1000.0).toLong() - 12L
-                } else 10_000L
-                val maxCap = if (longPress) 6000L else 65L
-                val cal = calibration
-                val strokes = batch.map { ev ->
-                    val pt = cal.pointFor(ev.slot, preset.rows, preset.cols)
-                    val delayMs = ((ev.t - anchorT) * 1000.0).toLong().coerceAtLeast(0L)
-                    val maxAllowedHold = (availMs - delayMs).coerceAtLeast(22L)
-                    val holdMs = (ev.hold * 1000.0).toLong().coerceIn(22L, min(maxCap, maxAllowedHold))
-                    Triple(pt, delayMs, holdMs)
-                }
+            if (idx < frames.size) {
+                val frame = frames[idx++]
+                val anchorT = frame.time
                 coroutineContext.ensureActive()
-                if (paused) continue
-                dispatchStrokes(strokes)
+                if (paused || seekReqSec != null) continue
+                // Recover callback latency against the song clock at every frame boundary.
+                val lateMs = ((now - anchorT) * 1000).toLong().coerceAtLeast(0)
+                val adjusted = if (lateMs == 0L) frame else frame.copy(parts = frame.parts.map { part ->
+                    val delay = (part.delay - lateMs).coerceAtLeast(0L)
+                    val end = (part.delay + part.hold - lateMs).coerceAtLeast(delay + 1)
+                    part.copy(delay = delay, hold = end - delay)
+                })
+                dispatchFrame(adjusted)
                 if (anchorT - lastProgress >= 0.05) {
                     lastProgress = anchorT
                     onProgress(anchorT.coerceIn(0.0, dur), dur)

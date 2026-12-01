@@ -153,10 +153,10 @@ object EngineConstants {
     const val GATE_RATIO = 0.90
     const val MIN_GATE = 0.040
     const val MAX_HOLD_SEC = 0.065
-    const val MAX_LONG_HOLD_SEC = 6.0
-    const val LONG_PRESS_RELEASE_GAP_SEC = 0.050
+    const val MAX_LONG_HOLD_SEC = 8.0
+    const val LONG_PRESS_RELEASE_GAP_SEC = 0.060
     const val LONG_PRESS_KEY_GAP_SEC = 0.045
-    const val LONG_PRESS_HARMONY_MAX_HOLD_SEC = 2.0
+    const val LONG_PRESS_HARMONY_MAX_HOLD_SEC = 2.4
     const val LONG_PRESS_MAX_POLY = 4
 
     const val MIN_NOTE_GAP_SEC = 0.045

@@ -45,6 +45,7 @@ class MainActivity : AppCompatActivity() {
     private var scores: List<LibraryScore> = emptyList()
     private var libraryBusy = false
     private var loadJob: Job? = null
+    private var importJob: Job? = null
     private var pendingImports: List<Uri> = emptyList()
 
     private val pickFileLauncher = registerForActivityResult(
@@ -95,7 +96,10 @@ class MainActivity : AppCompatActivity() {
             finish()
         }
         importButton.setOnClickListener {
-            pickFileLauncher.launch(arrayOf("*/*"))
+            if (importJob?.isActive == true) {
+                pendingImports = emptyList()
+                importJob?.cancel()
+            } else pickFileLauncher.launch(arrayOf("*/*"))
         }
         searchInput.doAfterTextChanged { renderLibrary() }
         renderLibrary()
@@ -166,7 +170,10 @@ class MainActivity : AppCompatActivity() {
             return
         }
         setLibraryBusy(true)
-        activityScope.launch {
+        val originalLabel = importButton.text
+        importButton.text = "取消导入"
+        importButton.isEnabled = true
+        importJob = activityScope.launch {
             var imported = 0
             var duplicates = 0
             val failures = mutableListOf<String>()
@@ -181,7 +188,7 @@ class MainActivity : AppCompatActivity() {
                     try {
                         val score = withContext(Dispatchers.IO) {
                             name = queryFileName(uri) ?: name
-                            ScoreLibrary.import(applicationContext, uri)
+                            ScoreLibrary.import(applicationContext, uri) { ensureActive() }
                         }
                         if (knownIds.add(score.id)) imported++ else duplicates++
                     } catch (error: CancellationException) {
@@ -196,10 +203,13 @@ class MainActivity : AppCompatActivity() {
                     else "$summary\n${failures.joinToString("\n")}"
                 Toast.makeText(this@MainActivity, summary, Toast.LENGTH_LONG).show()
             } catch (error: CancellationException) {
+                libraryStatusTv.text = "已取消导入"
                 throw error
             } catch (error: Exception) {
                 showMessage("曲库处理失败：${error.message ?: "未知错误"}")
             } finally {
+                importJob = null
+                importButton.text = originalLabel
                 setLibraryBusy(false)
             }
         }

@@ -91,7 +91,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
-            android:text="可先批量导入 .mid / .midi / .txt，每个文件不超过 10 MiB。TXT 需为非空 UTF-8 文本。\n导入会复制到应用私有曲库，无需悬浮窗权限，也不会启动悬浮服务。点击曲目后才发送到悬浮窗。"
+            android:text="可先批量导入 .mid / .midi / .txt，每个曲谱不超过 10 MiB。FLAC 可在本机提取单声部旋律并存为 MIDI。TXT 需为非空 UTF-8 文本。\n导入会复制到应用私有曲库，无需悬浮窗权限，也不会启动悬浮服务。点击曲目后才发送到悬浮窗。"
             android:textColor="#9aa0ae"
             android:textSize="13sp" />
 
